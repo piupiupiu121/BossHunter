@@ -92,19 +92,52 @@ API_ADAPTIVE_MEDIUM = 130
 HARD_MAX_PAGES = 50
 
 
+def _clean_city_entries(raw: Any) -> list[dict[str, str]]:
+    """Keep only entries whose name/code are usable scalars.
+
+    A hand-edited or corrupted snapshot must not leak a repr into the
+    search/API URL (non-scalar code), shadow a later valid entry for the
+    same city, or inject extra query parameters (non-digit code). Every
+    bundled Zhilian code is ASCII digits, so anything else is malformed.
+    """
+    cities: list[dict[str, str]] = []
+    if not isinstance(raw, list):
+        return cities
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        code = item.get("code")
+        if isinstance(code, bool):
+            continue
+        if isinstance(code, int):
+            code = str(code)
+        if not isinstance(name, str) or not isinstance(code, str):
+            continue
+        name = name.strip()
+        code = code.strip()
+        if name and code.isascii() and code.isdigit():
+            cities.append({"name": name, "code": code})
+    return cities
+
+
 def load_zhilian_city_snapshot() -> dict[str, Any]:
     """Load the isolated, local-only 智联 city snapshot without network access."""
     try:
         payload = json.loads(CITY_SNAPSHOT_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, RecursionError):
         payload = {}
-    cities = payload.get("cities") if isinstance(payload, dict) and isinstance(payload.get("cities"), list) else []
+    if not isinstance(payload, dict):
+        payload = {}
+    source = payload.get("source")
+    fetched_at = payload.get("fetched_at")
+    note = payload.get("note")
     return {
         "schema": "bosshunter.zhilian_cities.v1",
-        "source": str(payload.get("source") or "manual_authorized_snapshot_required") if isinstance(payload, dict) else "manual_authorized_snapshot_required",
-        "fetched_at": payload.get("fetched_at") if isinstance(payload, dict) else None,
-        "note": payload.get("note", "智联城市编码需要人工核验") if isinstance(payload, dict) else "智联城市编码需要人工核验",
-        "cities": cities,
+        "source": source.strip() if isinstance(source, str) and source.strip() else "manual_authorized_snapshot_required",
+        "fetched_at": fetched_at if isinstance(fetched_at, str) else None,
+        "note": note if isinstance(note, str) else "智联城市编码需要人工核验",
+        "cities": _clean_city_entries(payload.get("cities")),
     }
 
 
@@ -253,7 +286,13 @@ JS_EXTRACT_LIST = """
   const hasListRegion = Boolean(document.querySelector('.positionlist__list, [class*="positionlist"], .job-list-panel'));
   const strongLoginWallText = /登录查看更多|登录查看全部|立即登录/.test(text);
   const loginWallText = /请先登录|请登录|登录后(?:查看|继续|获取)|登录失效|账号登录|扫码登录/.test(text);
-  const loginDialog = Boolean(document.querySelector('[role="dialog"], .login-dialog, [class*="login-modal"], [class*="login-dialog"]'));
+  // A generic dialog (cookie consent, app promo, ...) is not a login wall;
+  // only a login-classed dialog or one whose own text asks for login is.
+  const loginDialogPattern = /请先登录|请登录|登录后(?:查看|继续|获取)|登录失效|账号登录|扫码登录|登录查看更多|登录查看全部|立即登录|手机号登录|短信登录|密码登录/;
+  const loginDialog = Boolean(document.querySelector('.login-dialog, [class*="login-modal"], [class*="login-dialog"]'))
+    || Array.from(document.querySelectorAll('[role="dialog"]')).some(
+      (node) => loginDialogPattern.test(node.textContent || '')
+    );
   const loginPage = /(?:^|\\/)(?:passport|login)(?:\\/|$)/i.test(window.location.pathname);
   // A sidebar login CTA is not a wall when job cards remain readable.
   const loginRequired = loginPage || /登录失效/.test(text)
@@ -701,9 +740,18 @@ def parse_zhilian_list_html(html: str, *, city: str = "", source_keyword: str = 
     if blocked and (blocked[0] != "login_required" or "账号异常" in html or "登录失效" in html):
         raise CollectionBlockedError(*blocked)
     root = _parse_tree(html)
+    # A generic dialog (cookie consent, app promo, ...) is not a login wall;
+    # only a login-classed dialog or one whose own text asks for login is.
     login_dialog = any(
-        node.attrs.get("role") == "dialog"
-        or any(name in node.attrs.get("class", "") for name in ("login-dialog", "login-modal"))
+        any(name in node.attrs.get("class", "") for name in ("login-dialog", "login-modal"))
+        or (
+            node.attrs.get("role") == "dialog"
+            and re.search(
+                r"请(?:先)?登录|登录后(?:查看|继续|获取)|登录失效|账号登录|扫码登录"
+                r"|登录查看更多|登录查看全部|立即登录|手机号登录|短信登录|密码登录",
+                node.text(),
+            )
+        )
         for node in root.descendants()
     )
     if blocked and login_dialog:
@@ -1602,7 +1650,11 @@ class ZhilianCollector:
 
     @staticmethod
     def _candidate_from_detail(detail: dict[str, Any], base: JobCandidate) -> JobCandidate:
-        source_job_id = str(detail.get("source_job_id") or base.source_job_id)
+        # Strip like every other detail field: a padded attribute value
+        # would mint a second identity for the same job, and a
+        # whitespace-only value must fall back to the list candidate's id
+        # instead of collapsing distinct jobs onto one blank key.
+        source_job_id = str(detail.get("source_job_id") or "").strip() or base.source_job_id
         detail_url = _detail_url(str(detail.get("url") or ""), source_job_id) or base.url
         return JobCandidate(
             platform="zhilian", source_job_id=source_job_id,

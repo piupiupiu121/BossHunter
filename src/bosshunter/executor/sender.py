@@ -183,6 +183,21 @@ def _sleep_or_stop(seconds: float, stop_event) -> bool:
     return False
 
 
+def _stopped_after_submit() -> dict:
+    """Ambiguous result for a stop requested after the greeting was submitted.
+
+    Unlike a plain "stopped" (nothing sent, safe to retry later), the message
+    may already be delivered, so callers must record it for manual checking
+    instead of leaving the job ready for an automatic resend.
+    """
+    return {
+        "success": False,
+        "error": "send_stopped_unverified",
+        "history_detail": "招呼语已提交，但验证完成前收到停止请求；为避免重复发送，请人工检查",
+        "skip_backoff": True,
+    }
+
+
 def _detect_greet_popup(target_id: str) -> dict:
     detect_popup_js = """
     (() => {
@@ -1054,8 +1069,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
     if contact_action == "first_contact_submitted":
         for _ in range(max(1, verification_attempts)):
             if _sleep_or_stop(0.5, stop_event):
-                close_tab(target_id)
-                return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
+                return _stopped_after_submit(), target_id
             delivery_state = _message_delivery_state(target_id, greeting)
             if delivery_state == "failed":
                 return {
@@ -1066,8 +1080,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 }, target_id
             if delivery_state == "delivered":
                 if _sleep_or_stop(2, stop_event):
-                    close_tab(target_id)
-                    return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
+                    return _stopped_after_submit(), target_id
                 if _message_delivery_state(target_id, greeting) == "delivered":
                     close_tab(target_id)
                     return {
@@ -1173,8 +1186,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
 
     for _ in range(max(1, verification_attempts)):
         if _sleep_or_stop(0.5, stop_event):
-            close_tab(target_id)
-            return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
+            return _stopped_after_submit(), target_id
         delivery_state = _message_delivery_state(target_id, greeting)
         if delivery_state == "failed":
             return {
@@ -1185,8 +1197,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             }, target_id
         if delivery_state == "delivered":
             if _sleep_or_stop(2, stop_event):
-                close_tab(target_id)
-                return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
+                return _stopped_after_submit(), target_id
             if _message_delivery_state(target_id, greeting) == "delivered":
                 close_tab(target_id)
                 return {"success": True, "verified": True}, None
@@ -1301,6 +1312,21 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
         for job in unsupported_jobs:
             console.print(f"[yellow]跳过岗位：{escape(str(job.get('company', '')))}｜{escape(str(job.get('title', '')))}（来源平台未提供发送适配器）[/yellow]")
         jobs = [job for job in jobs if job not in unsupported_jobs]
+    # Generation deliberately keeps over-300 drafts intact for the user to
+    # trim (only a style issue is recorded), and every manual entry point
+    # enforces the 300-character cap -- but nothing stopped such a draft,
+    # saved as selection='generated', from being submitted over the limit
+    # (or silently truncated by the platform input). Block it here, before
+    # quota scheduling, leaving status and draft untouched for editing.
+    overlong_jobs = [
+        job for job in jobs
+        if len(str(job.get("greeting") or "").strip()) > 300
+    ]
+    send_report["overlong_greeting_ids"] = [str(job["id"]) for job in overlong_jobs]
+    for job in overlong_jobs:
+        console.print(f"[yellow]跳过岗位：{escape(str(job.get('company', '')))}｜{escape(str(job.get('title', '')))}（招呼语超过300字，请精简后再发送）[/yellow]")
+    if overlong_jobs:
+        jobs = [job for job in jobs if job not in overlong_jobs]
     send_report["eligible_count"] = len(jobs)
     send_report["deferred_count"] = len(workbench_job_ids) if workbench_job_ids else len(jobs)
 
@@ -1448,6 +1474,10 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     backoff.record_success()
                 else:
                     error = result_data.get("error", "unknown")
+                    if error == "send_stopped_unverified":
+                        # Recorded below like other ambiguous sends; the stop
+                        # check at the top of the loop ends the batch.
+                        send_report["stop_reason"] = "stopped"
                     if error in {"daily_platform_page_limit", "persistent_risk_lock"}:
                         send_report["stop_reason"] = error
                         console.print("[yellow]为了账户安全，已达到平台页面访问上限或仍处于风险冷却，停止投递[/yellow]")

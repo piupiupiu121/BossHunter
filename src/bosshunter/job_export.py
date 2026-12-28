@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any, Iterable
 
 from bosshunter.cities import get_city_code
-from bosshunter.job_filters import _escape_like, city_match_clause, job_keyword_match_clause, matches_hr_activity, parse_monthly_salary_k, validate_hr_activity_filter
+from bosshunter.job_filters import _escape_like, balanced_or_clause, city_match_clause, job_keyword_match_clause, matches_hr_activity, parse_monthly_salary_k, validate_hr_activity_filter
 
 
 MAX_EXPORT_JOB_IDS = 1000
@@ -97,7 +97,9 @@ def _filtered_rows(conn: sqlite3.Connection, filters: dict[str, Any] | None = No
 	def values(name: str) -> list[str]:
 		value = filters.get(name)
 		if isinstance(value, list):
-			return [str(item).strip() for item in value if str(item).strip()]
+			# Dedupe preserving order: repeats add no matches, but each one
+			# used to add another OR/IN branch to the query.
+			return list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
 		return [str(value).strip()] if str(value or "").strip() else []
 
 	cities = values("city")
@@ -134,7 +136,7 @@ def _filtered_rows(conn: sqlite3.Connection, filters: dict[str, Any] | None = No
 			else:
 				education_conditions.append("education LIKE ? ESCAPE '\\'")
 				params.append(f"%{_escape_like(value)}%")
-		conditions.append(f"({' OR '.join(education_conditions)})")
+		conditions.append(f"({balanced_or_clause(education_conditions)})")
 	minimum_score = filters.get("min_score")
 	if minimum_score not in (None, ""):
 		try:
@@ -285,6 +287,18 @@ def build_csv(rows: list[dict[str, Any]]) -> bytes:
 	return buffer.getvalue().encode("utf-8-sig")
 
 
+# Excel 单个单元格最多容纳 32767 个字符；openpyxl 会静默截断超长文本，
+# 导出后无从得知 JD 等字段丢了尾部。截断时留显式标记（CSV 无此上限，不截断）。
+_XLSX_CELL_LIMIT = 32767
+_XLSX_TRUNCATION_MARKER = "…[内容过长，已截断]"
+
+
+def _xlsx_cell_value(value: Any) -> Any:
+	if isinstance(value, str) and len(value) > _XLSX_CELL_LIMIT:
+		return value[: _XLSX_CELL_LIMIT - len(_XLSX_TRUNCATION_MARKER)] + _XLSX_TRUNCATION_MARKER
+	return value
+
+
 def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
 	try:
 		from openpyxl import Workbook
@@ -299,7 +313,8 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
 	for cell in sheet[1]:
 		cell.font = Font(bold=True)
 	for job in rows:
-		values = _row_values(job)
+		raw_values = _row_values(job)
+		values = [_xlsx_cell_value(value) for value in raw_values]
 		sheet.append(values)
 		# openpyxl 会把「=」开头的字符串写成公式单元格；强制回文本，避免打开导出文件
 		# 时执行平台数据或招呼语里的公式。CSV 侧由 _csv_safe 加前导撇号实现同一策略。
@@ -309,7 +324,8 @@ def build_xlsx(rows: list[dict[str, Any]]) -> bytes:
 		url_column = next(index for index, (_, key) in enumerate(EXPORT_COLUMNS, start=1) if key == "url")
 		cell = sheet.cell(sheet.max_row, url_column)
 		if cell.value:
-			cell.hyperlink = str(cell.value)
+			# 显示文本可能因超长被截断并带标记；超链接目标保留原始完整 URL。
+			cell.hyperlink = str(raw_values[url_column - 1])
 			cell.style = "Hyperlink"
 	for index, (_, key) in enumerate(EXPORT_COLUMNS, start=1):
 		max_length = max(len(str(sheet.cell(row, index).value or "")) for row in range(1, min(sheet.max_row, 30) + 1))

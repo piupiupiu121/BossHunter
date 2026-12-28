@@ -1,10 +1,14 @@
 """Throttle module - Gaussian delay + burst penalty for anti-detection."""
 
+import getpass
+import hashlib
 import random
 import re
+import socket
 import time
 from collections import deque
-from datetime import datetime
+from datetime import date, datetime
+from functools import lru_cache
 from itertools import pairwise
 from threading import Event
 
@@ -15,12 +19,20 @@ class RequestThrottle:
     def __init__(self, delay_min: float = 60.0, delay_max: float = 180.0) -> None:
         self._delay_min = delay_min
         self._delay_max = delay_max
-        self._last_request_time = 0.0
+        # Monotonic timestamps: a wall-clock adjustment (NTP sync, manual
+        # change, VM resume) must neither stretch the interval by the size
+        # of a rollback nor erase it (and the burst window) on a jump ahead.
+        # None until the first mark, so the first wait enforces no interval
+        # even when the monotonic clock is still near zero after boot.
+        self._last_request_time: float | None = None
         self._recent_times: deque[float] = deque(maxlen=12)
 
     def wait(self, stop_event: Event | None = None) -> bool:
         """Block until it's safe to send the next request."""
-        elapsed = time.time() - self._last_request_time
+        if self._last_request_time is None:
+            elapsed = float("inf")
+        else:
+            elapsed = max(0.0, time.monotonic() - self._last_request_time)
         mean = (self._delay_min + self._delay_max) / 2
         std = (self._delay_max - self._delay_min) / 4
         base_sleep = max(0, random.gauss(mean, std) - elapsed)
@@ -40,20 +52,20 @@ class RequestThrottle:
 
     def mark(self) -> None:
         """Record that a request was just sent."""
-        now = time.time()
+        now = time.monotonic()
         self._last_request_time = now
         self._recent_times.append(now)
 
     @property
     def has_marked_request(self) -> bool:
         """Return whether at least one request has been recorded."""
-        return self._last_request_time > 0
+        return self._last_request_time is not None
 
     def _burst_penalty(self) -> float:
         """Extra delay when requests arrive in bursts."""
         if not self._recent_times:
             return 0.0
-        now = time.time()
+        now = time.monotonic()
         recent_15s = sum(1 for ts in self._recent_times if now - ts <= 15)
         recent_45s = sum(1 for ts in self._recent_times if now - ts <= 45)
         if recent_45s >= 6:
@@ -202,6 +214,33 @@ class ProgressiveBackoff:
         return self._consecutive_errors >= 3
 
 
+@lru_cache(maxsize=1)
+def _day_off_salt() -> str:
+    """Per-machine salt so different installations rest on different days."""
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 - a missing passwd entry must not block sending
+        user = ""
+    return f"{socket.gethostname()}|{user}"
+
+
+def _daily_day_off_uniform(day: date) -> float:
+    """Stable pseudo-random draw in [0, 1) for one local calendar day."""
+    digest = hashlib.sha256(
+        f"bosshunter-day-off-v1|{day.isoformat()}|{_day_off_salt()}".encode()
+    ).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
+
+
 def should_take_day_off(probability: float = 0.05) -> bool:
-    """Random chance to skip a day entirely (anti-pattern detection)."""
-    return random.random() < probability
+    """Random chance to skip a day entirely (anti-pattern detection).
+
+    The draw is keyed by the local date (the same day boundary the send
+    windows use), so every run and platform agrees on whether today is a
+    rest day. Re-rolling per invocation would let a retry -- or collecting
+    on another platform -- silently cancel the rest day, and would make
+    the effective rest probability depend on how often the tool is run.
+    Across days the draw is uniform, so the long-run share of rest days
+    still matches ``probability``.
+    """
+    return _daily_day_off_uniform(datetime.now().date()) < probability

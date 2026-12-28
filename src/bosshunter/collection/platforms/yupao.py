@@ -106,19 +106,44 @@ def section(body: str, heading: str, end: str) -> str:
 
 _DEGREE = r"(?:博士后|博士|硕士|本科|大专)"
 # Degree mentions the JD explicitly rejects must not become the requirement:
-# 「大专及以下勿投，需本科」is a 本科 job, 「谢绝博士后，本科即可」likewise.
+# 「大专及以下勿投，需本科」is a 本科 job, 「谢绝博士后，本科即可」likewise,
+# as is the postposed form 「大专学历不接受，需本科」/「硕士不要求，本科即可」.
 # 无/非 are deliberately absent: 「无本科勿投」「非本科勿投」require the degree.
+# A postposed verb followed by another object (「本科不接受应届生」
+# 「本科学历不要求工作经验」) negates that object, not the degree, so it
+# only counts at a clause boundary.
 _NEGATED_DEGREE = re.compile(
     r"(?<!不)(?:谢绝|拒绝|不招|不接受|不要|不要求|无需|不需要)\s*"
     + _DEGREE + r"(?:\s*[/、和及]\s*" + _DEGREE + r")*"
     + r"|(?<!非)(?<!无)" + _DEGREE
-    + r"(?:及以下|以下)?\s*(?:学历)?\s*(?:勿投|请勿投递|不予考虑)"
+    + r"(?:及以下|以下)?\s*(?:学历|学位)?\s*者?\s*"
+    + r"(?:勿投|请勿投递|不予考虑|不作要求|不做要求"
+    + r"|(?:不予接受|不接受|不招收|不招|不要求|不考虑)(?:投递|应聘)?"
+    + r"(?=[，。；;、\s]|$))"
+)
+
+
+# Beyond the JD opening, only explicit requirement phrasing counts, so
+# incidental degree mentions (team/client credentials) stay unreported and
+# a merely preferred degree does not become the requirement.
+_EDUCATION_REQUIREMENT = re.compile(
+    r"学历不限"
+    r"|学历(?:要求)?[：:\s]*(?:为|是)?\s*(博士|硕士|本科|大专)(?!\s*优先)"
+    r"|(博士|硕士|本科|大专)(?:及以上|以上)?\s*(?:学历|学位)(?!\s*优先)"
+    r"|(博士|硕士|本科|大专)(?:及以上|以上)?(?:毕业|即可)"
 )
 
 
 def _education_from_jd(jd: str) -> str:
-    match = re.search(r"博士|硕士|本科|大专|学历不限", _NEGATED_DEGREE.sub("", jd[:100]))
-    return match[0] if match else ""
+    cleaned = _NEGATED_DEGREE.sub("", jd)
+    match = re.search(r"博士|硕士|本科|大专|学历不限", cleaned[:100])
+    if match:
+        return match[0]
+    # Requirements often sit after a long 职责 section, past the opening.
+    match = _EDUCATION_REQUIREMENT.search(cleaned)
+    if not match:
+        return ""
+    return next((group for group in match.groups() if group), "学历不限")
 
 
 def parse_detail(page: dict, city: str, keyword: str, url: str) -> JobCandidate:
@@ -135,7 +160,14 @@ def parse_detail(page: dict, city: str, keyword: str, url: str) -> JobCandidate:
         address = summary[1].strip() if summary else ""
     header = body.split("职位详情", 1)[0]
     choices = [city] if city != "全国" else YUPAO_CITIES.keys()
-    reported_city = next((c for c in choices if c != "全国" and address.startswith(c)), "")
+    # Streets named after other cities (南京东路/北京路/广州大道) are common;
+    # a bare city prefix immediately followed by a street suffix is a street
+    # name, not the job's city, so let the explicit 市 form below decide.
+    reported_city = next(
+        (c for c in choices if c != "全国" and address.startswith(c)
+         and not re.match(r"[东南西北中]?(?:路|街|大道|巷|弄)", address[len(c):])),
+        "",
+    )
     if not reported_city:
         # Province-prefixed addresses ("广东省深圳市南山区") name the city
         # mid-string; requiring the 市 suffix keeps street/building names
@@ -210,9 +242,23 @@ class YupaoCollector:
             if page is not None:
                 current = urlsplit(page["url"])
                 body = page["body"]
-                if _RISK.search(page["title"] + "\n" + body):
+                # Risk/login words also occur inside usable pages (a
+                # 安全验证 job's title/JD, 请先登录OA onboarding text), so
+                # only treat them as an interstitial when the page does not
+                # already show the requested listing or detail content.
+                if detail:
+                    usable = job_id(page["url"]) == job_id(url) and (
+                        job_is_offline(body) or "职位详情" in body
+                    )
+                else:
+                    usable = matches_search(url, page["url"], page["title"]) and (
+                        bool(page["links"]) or bool(_EMPTY.search(body))
+                    )
+                if not usable and _RISK.search(page["title"] + "\n" + body):
                     raise CollectionError("rate_limit", "平台要求验证或限制访问，已停止本渠道")
-                if re.search(r"/(?:login|passport)(?:/|$)", current.path) or _LOGIN.search(body):
+                if not usable and (
+                    re.search(r"/(?:login|passport)(?:/|$)", current.path) or _LOGIN.search(body)
+                ):
                     raise CollectionError("login_required", "请先在原平台登录")
                 if current.scheme != "https" or current.netloc != HOST:
                     raise CollectionError("unexpected_page", "页面跳转到其他站点")

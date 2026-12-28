@@ -175,6 +175,49 @@ class DealBreakerTests(unittest.TestCase):
 
         self.assertIsNone(result)
 
+    def test_negated_occurrences_do_not_match(self):
+        # JD 明确否定排除词时不应硬过滤：非外包/无驻场/不要求硕士/
+        # 无需经验年限/不在某城市，都是用户想要的岗位而非雷区。
+        self.assertIsNone(matching_deal_breaker("非外包Java开发工程师", ["外包"]))
+        jd = "本岗位非外包，无驻场要求，不要求硕士学历，无需3年经验，工作地成都，不在上海办公"
+        self.assertIsNone(
+            matching_deal_breaker(jd, ["外包", "驻场", "硕士", "3年经验", "上海"])
+        )
+        self.assertIsNone(matching_deal_breaker("无996，无大小周", ["996", "大小周"]))
+        self.assertIsNone(
+            matching_deal_breaker("no outsourcing, non-996 schedule", ["outsourcing", "996"])
+        )
+        self.assertIsNone(matching_deal_breaker("是否外包：否，驻场：无", ["外包", "驻场"]))
+
+    def test_real_occurrence_beside_negated_one_still_matches(self):
+        self.assertEqual(
+            matching_deal_breaker("宣传非外包，实际为外包驻场岗位", ["外包"]), "外包"
+        )
+        self.assertEqual(matching_deal_breaker("外包岗位，无996", ["外包", "996"]), "外包")
+
+    def test_negated_requirement_phrasing_still_matches(self):
+        # 「非硕士勿投」「无外包经验勿投」是硬性要求，不是岗位属性的否定。
+        self.assertEqual(matching_deal_breaker("非硕士勿投", ["硕士"]), "硕士")
+        self.assertEqual(matching_deal_breaker("无外包经验勿投", ["外包"]), "外包")
+        self.assertEqual(matching_deal_breaker("非上海户籍勿投", ["上海"]), "上海")
+
+    def test_double_negation_still_matches(self):
+        # 无非 = 只不过；并非无 = 其实有。两者都不是对排除词的否定。
+        self.assertEqual(matching_deal_breaker("无非外包岗位", ["外包"]), "外包")
+        self.assertEqual(matching_deal_breaker("并非无996", ["996"]), "996")
+
+    def test_quick_score_passes_negated_deal_breakers(self):
+        score, reason = quick_score(
+            {
+                "title": "非外包Java开发",
+                "company": "某科技",
+                "salary": "15-25K",
+                "jd": "无驻场要求，不要求硕士学历",
+            },
+            {"profile": {"deal_breakers": ["外包"], "jd_deal_breakers": ["驻场", "硕士"]}},
+        )
+        self.assertEqual(score, 100, reason)
+
 
 class BlockedCompanyEdgeCaseTests(unittest.TestCase):
     def test_none_company_returns_none(self):
@@ -201,6 +244,40 @@ class BlockedCompanyEdgeCaseTests(unittest.TestCase):
         result = matching_blocked_company("ABC科技", ["abc", "科技"])
 
         self.assertEqual(result, "abc")
+
+    def test_fullwidth_and_whitespace_variants_match(self):
+        # 平台展示名与手写黑名单常在全/半角、内部空格上不一致，不能因此漏判。
+        cases = [
+            ("ABC科技有限公司", "ＡＢＣ科技"),
+            ("ＡＢＣ科技有限公司", "ABC科技"),
+            ("某 科技 有限公司", "某科技有限公司"),
+            ("某　科技有限公司", "某科技"),
+            ("某科技(成都)有限公司", "某科技（成都）有限公司"),
+            ("某\u200b科技有限公司", "某科技"),
+        ]
+        for company, rule in cases:
+            with self.subTest(company=company, rule=rule):
+                self.assertEqual(matching_blocked_company(company, [rule]), rule)
+
+    def test_legal_suffix_full_name_matches_short_platform_name(self):
+        # 黑名单抄的是营业执照全称、平台只显示简称时，子串方向相反也会漏判。
+        cases = [
+            ("某科技", "某科技有限公司"),
+            ("某科技公司", "某科技有限公司"),
+            ("某科技（成都分公司）", "某科技有限公司"),
+            ("某集团", "某集团有限公司"),
+            ("Acme", "Acme Inc."),
+            ("Acme Corp", "Acme Corporation"),
+        ]
+        for company, rule in cases:
+            with self.subTest(company=company, rule=rule):
+                self.assertEqual(matching_blocked_company(company, [rule]), rule)
+
+    def test_legal_suffix_core_does_not_block_different_companies(self):
+        # 核心名只做相等比较，不做子串扩张，避免误伤名称相近的其它公司。
+        self.assertIsNone(matching_blocked_company("某科技园运营有限公司", ["某科技有限公司"]))
+        self.assertIsNone(matching_blocked_company("某科技控股有限公司", ["某科技有限公司"]))
+        self.assertIsNone(matching_blocked_company("正常公司", ["某科技有限公司"]))
 
 
 class SalaryParseEdgeCaseTests(unittest.TestCase):
@@ -248,6 +325,21 @@ class SalaryParseEdgeCaseTests(unittest.TestCase):
         self.assertEqual(parse_monthly_salary_k("15−25K"), (15.0, 25.0))
         self.assertEqual(parse_monthly_salary_k("1.5–2.5万"), (15.0, 25.0))
         self.assertEqual(parse_monthly_salary_k("8000–15000元"), (8.0, 15.0))
+
+    def test_dao_range_separator(self):
+        # 「到」与已支持的「至」同为中文区间写法，不能只解析出一个端点：
+        # 丢下限会误判远超上限，丢上限会误判低于硬性要求。
+        self.assertEqual(parse_monthly_salary_k("15到25K"), (15.0, 25.0))
+        self.assertEqual(parse_monthly_salary_k("15K到25K"), (15.0, 25.0))
+        self.assertEqual(parse_monthly_salary_k("1.5万到2万"), (15.0, 20.0))
+        self.assertEqual(parse_monthly_salary_k("8000到12000元"), (8.0, 12.0))
+        self.assertEqual(parse_monthly_salary_k("8千到1.2万"), (8.0, 12.0))
+        self.assertEqual(parse_monthly_salary_k("24万到36万/年"), (20.0, 30.0))
+        # 「到手」不是区间分隔，单值语义不变；日薪仍不可解析为月薪。
+        self.assertEqual(parse_monthly_salary_k("到手15K"), (15.0, 15.0))
+        self.assertEqual(parse_monthly_salary_k("15K到手"), (15.0, 15.0))
+        self.assertIsNone(parse_monthly_salary_k("300到400元/天"))
+        self.assertIsNone(parse_monthly_salary_k("15到25"))
 
     def test_thousands_separator_salary_formats(self):
         self.assertEqual(parse_monthly_salary_k("8,000-15,000元/月"), (8.0, 15.0))
@@ -304,6 +396,15 @@ class CityMatchClauseTests(unittest.TestCase):
     def test_mixed_empty_and_valid_city_keeps_valid_matches(self):
         stored = ["北京", "北京·朝阳区", "上海"]
         self.assertEqual(self._query_cities(stored, ["·", "北京"]), ["北京", "北京·朝阳区"])
+
+    def test_many_city_filters_do_not_exceed_sqlite_expression_depth(self):
+        # A flat ``a OR b OR c ...`` chain is a left-deep expression tree:
+        # ~500 city values (or 1000 repeats of one city) used to raise
+        # sqlite3.OperationalError instead of returning the matching rows.
+        stored = ["北京·朝阳区", "上海·浦东新区"]
+        distinct = [f"城市{i}" for i in range(600)] + ["北京"]
+        self.assertEqual(self._query_cities(stored, distinct), ["北京·朝阳区"])
+        self.assertEqual(self._query_cities(stored, ["北京"] * 1000), ["北京·朝阳区"])
 
     def test_like_wildcards_in_city_filter_are_matched_literally(self):
         stored = ["北京·朝阳区", "上海·浦东新区", "%·测试区", "上_·测试区", "a\\b·测试区", "aXb·测试区"]

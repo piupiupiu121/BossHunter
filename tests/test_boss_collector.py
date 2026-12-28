@@ -105,6 +105,44 @@ class BossCollectorUnitTests(TestCase):
         })
         self.assertNotIn("sortType", build_boss_filter_query(normalized))
 
+    def test_boss_filter_range_label_variants_are_not_silently_dropped(self):
+        # Hand-edited config copied from the site / typed with a Chinese IME
+        # commonly carries en/em dashes, 至/到 range separators, spaces or
+        # full-width digits. Those spellings of a documented scale label must
+        # still apply the filter instead of silently searching unfiltered,
+        # and variants of the same label must deduplicate to one code.
+        normalized = normalize_boss_search_filters({
+            "scale": [
+                "100–499人", "100—499人", "100~499人", "100至499人",
+                "100 - 499 人", "１００-４９９人", "500-999人", "任意规模",
+            ],
+            "experience": ["1－3年"],
+            "salary": ["10-20k"],
+        })
+
+        self.assertEqual(normalized, {
+            "scale": ["100-499人", "500-999人"],
+            "experience": ["1-3年"],
+            "salary": ["10-20K"],
+        })
+        query = parse_qs(build_boss_filter_query(normalized))
+        self.assertEqual(query["scale"], ["303,304"])
+
+    def test_boss_filter_industry_codes_reject_non_ascii_digits(self):
+        # Python's \d matches full-width and Arabic-Indic digits, so those
+        # used to pass validation and be percent-encoded into the query as
+        # garbage codes. Full-width digits normalize to the real code;
+        # other Unicode digits are rejected, and duplicates collapse.
+        normalized = normalize_boss_search_filters({
+            "industry": ["１００００１", "100001", "١٠٠٠٠٢", "200002"],
+        })
+
+        self.assertEqual(normalized, {"industry": ["100001", "200002"]})
+        self.assertEqual(
+            parse_qs(build_boss_filter_query(normalized))["industry"],
+            ["100001,200002"],
+        )
+
     def test_list_script_targets_job_card_wrap(self):
         self.assertIn(".job-card-wrap", JS_EXTRACT_LIST)
         self.assertIn(".job-name", JS_EXTRACT_LIST)
@@ -363,6 +401,49 @@ class BossCollectorCollectionTests(TestCase):
         self.assertEqual(collected[0].company, "示例科技")
         self.assertIn("AI 平台开发", collected[0].jd)
         self.assertEqual(collected[0].source_job_id, "abc123")
+
+    def test_detail_page_for_another_job_is_not_saved_under_list_job(self):
+        # A closed/redirected detail tab (or a stale previous detail page)
+        # can render a different job; JS_EXTRACT_DETAIL reports the actual
+        # pathname, so its JD must not be recorded under the list job's id.
+        list_jobs = [{
+            "title": "AI 工程师", "company": "示例科技",
+            "url": "/job_detail/abc123.html",
+        }]
+        for detail_url, expected_saved in (
+            ("/job_detail/abc123.html", 1),
+            ("/job_detail/other999.html", 0),
+            ("/", 0),
+        ):
+            with self.subTest(detail_url=detail_url):
+                detail = {
+                    "title": "另一岗位", "company": "另一公司",
+                    "jd": "另一岗位的 JD。", "url": detail_url,
+                }
+                browser = self._make_browser(list_jobs=list_jobs, detail=detail)
+                collected, failures = [], []
+                hooks = CollectorHooks(
+                    stop_event=None,
+                    on_list_candidate=lambda _c: True,
+                    on_candidate=lambda c: collected.append(c) or True,
+                    on_parse_failed=failures.append,
+                    on_event=lambda **_kw: None,
+                )
+                result = BossCollector(
+                    browser=browser,
+                    throttle_factory=lambda **_kw: self._make_throttle(),
+                    sleep=lambda _s: None,
+                ).collect(
+                    PlatformCollectionRequest(
+                        "boss", ["AI"], ["北京"], {"北京": "101010100"}, max_pages=1),
+                    hooks,
+                )
+                self.assertEqual(len(collected), expected_saved)
+                if expected_saved:
+                    self.assertEqual(result.status, "completed")
+                else:
+                    self.assertEqual(result.status, "completed_with_shortage")
+                    self.assertTrue(any("不一致" in failure for failure in failures))
 
     def test_callback_stop_ends_collection(self):
         list_jobs = [
@@ -911,6 +992,70 @@ class BossEdgeCaseTests(TestCase):
         self.assertEqual(result.status, "stopped")
         self.assertEqual(result.reason_code, "user_stopped")
 
+    def test_close_tab_failure_still_recycles_both_tabs_and_keeps_result(self):
+        # Scroll-list mode owns two tabs (search + detail). Closing is
+        # best-effort cleanup: if closing the detail tab raises (e.g. the
+        # browser runtime died mid-run), the search tab must still be
+        # recycled and the finished collection result must not be replaced
+        # by the cleanup error.
+        from bosshunter.collection.platforms.boss import JS_IS_SCROLL_LIST
+
+        job = {
+            "title": "AI 工程师", "salary": "20-30K", "company": "测试公司",
+            "experience": "3-5年", "education": "本科",
+            "url": "/job_detail/test001.html",
+        }
+        detail = {"title": "AI 工程师", "company": "测试公司", "jd": "负责开发"}
+
+        def evaluate(_target, script):
+            if script == JS_DETECT_COLLECTION_RISK:
+                return json.dumps({"risk": None})
+            if script == JS_EXTRACT_LIST:
+                return json.dumps([job])
+            if script == JS_EXTRACT_DETAIL:
+                return json.dumps(detail)
+            if script == JS_IS_SCROLL_LIST:
+                return True
+            return "{}"
+
+        opened = iter(["search-tab", "detail-tab"])
+        closed = []
+
+        def close_tab(target):
+            closed.append(target)
+            raise RuntimeError("browser runtime gone")
+
+        browser = BossBrowser(
+            new_tab=lambda url, **_kw: next(opened),
+            close_tab=close_tab,
+            evaluate=evaluate,
+            navigate=lambda _t, _u: True,
+            scroll=lambda *_a, **_kw: True,
+            wait_for_load=lambda *_a, **_kw: True,
+        )
+        collected = []
+        hooks = CollectorHooks(
+            stop_event=None,
+            on_list_candidate=lambda _c: True,
+            on_candidate=lambda c: collected.append(c) or True,
+            on_parse_failed=lambda _r: None,
+            on_event=lambda **_kw: None,
+        )
+        throttle = MagicMock()
+        throttle.wait.return_value = False
+        result = BossCollector(
+            browser=browser,
+            sleep=lambda _: None,
+            throttle_factory=lambda **_kw: throttle,
+        ).collect(
+            PlatformCollectionRequest("boss", ["AI"], ["北京"], {"北京": "101010100"}, max_pages=1),
+            hooks,
+        )
+        self.assertEqual(closed, ["detail-tab", "search-tab"])
+        self.assertEqual(len(collected), 1)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.reason_code, "search_exhausted")
+
 
 class BossDetailScriptTests(TestCase):
     def test_detail_script_reads_hr_card_before_company_attr(self):
@@ -934,8 +1079,12 @@ class BossDetailScriptTests(TestCase):
         from bosshunter.collection.platforms.boss import HR_ACTIVE_PATTERN
 
         labels = [
-            "在线", "刚刚活跃", "今日活跃", "本周活跃", "本月活跃", "半年前活跃",
+            "在线", "当前在线", "刚刚活跃", "今日活跃", "今天活跃", "昨日活跃", "昨天活跃",
+            "本周活跃", "本月活跃", "半年前活跃", "近半年活跃",
             "3日内活跃", "3天内活跃", "两天内活跃", "2周内活跃", "二周内活跃", "2月内活跃", "3个月内活跃", "十天内活跃",
+            # parse_hr_active_days 已能解析的相对时间文案，卡片兜底提取也必须抓得到，
+            # 否则 hr_active 为空会被当作未知活跃度，绕过新鲜度过滤。
+            "30分钟前活跃", "2小时前活跃", "近7天活跃", "最近7天活跃", "1年前活跃",
         ]
         for label in labels:
             with self.subTest(label=label):
@@ -981,7 +1130,8 @@ console.log(eval(script));
         return json.loads(proc.stdout)
 
     def test_multi_day_activity_labels_reach_hr_active(self):
-        for label in ["3日内活跃", "3天内活跃", "两天内活跃", "2周内活跃", "2月内活跃", "3个月内活跃", "半年前活跃"]:
+        for label in ["3日内活跃", "3天内活跃", "两天内活跃", "2周内活跃", "2月内活跃", "3个月内活跃", "半年前活跃",
+                      "昨日活跃", "2小时前活跃", "近7天活跃", "1年前活跃", "近半年活跃"]:
             with self.subTest(label=label):
                 info = self._run_detail_script(
                     name_text="张经理", name_children=label, card_text=f"张经理{label}\n招聘者",

@@ -1,5 +1,6 @@
 """Configuration loader for BossHunter."""
 
+import math
 import os
 import re
 import tempfile
@@ -292,6 +293,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
     if user_cfg:
         _deep_merge(cfg, user_cfg)
     _normalize_config_sections(cfg)
+    _inherit_legacy_boss_search(cfg, credentials, user_cfg)
     user_ai = user_cfg.get("ai") if isinstance(user_cfg.get("ai"), dict) else {}
     service = cfg["ai"].get("service")
     # A hand-edited non-string service must reach _validate_ai_provider as a
@@ -450,6 +452,37 @@ def _normalize_internship_salary_filter(config: dict[str, Any]) -> None:
         profile["filter_unparsed_salary"] = False
 
 
+def _inherit_legacy_boss_search(
+    config: dict[str, Any], *raw_configs: dict[str, Any]
+) -> None:
+    """Let pre-platform ``search`` values fill missing BOSS search fields.
+
+    Keywords/cities/city_codes/filters have empty platform defaults, so the
+    collection layer can already tell an unset platform field from a legacy
+    value. ``max_pages``/``sort`` have non-empty defaults (3/``default``),
+    which would silently shadow an old config that only sets the top-level
+    ``search`` section. Inherit those two here, where the raw files still
+    show whether the platform field was written explicitly.
+    """
+    platforms = config.get("platforms")
+    boss = platforms.get("boss") if isinstance(platforms, dict) else None
+    boss_search = boss.get("search") if isinstance(boss, dict) else None
+    legacy_search = config.get("search")
+    if not isinstance(boss_search, dict) or not isinstance(legacy_search, dict):
+        return
+    explicit: set[str] = set()
+    for raw in raw_configs:
+        raw_platforms = raw.get("platforms") if isinstance(raw, dict) else None
+        raw_boss = raw_platforms.get("boss") if isinstance(raw_platforms, dict) else None
+        raw_search = raw_boss.get("search") if isinstance(raw_boss, dict) else None
+        if isinstance(raw_search, dict):
+            explicit.update(raw_search)
+    for field in ("max_pages", "sort"):
+        value = legacy_search.get(field)
+        if field not in explicit and value not in (None, ""):
+            boss_search[field] = value
+
+
 def _normalize_config_sections(config: dict[str, Any]) -> dict[str, Any]:
     """Replace malformed sections and discard retired collection-count settings."""
     for section, defaults in DEFAULTS.items():
@@ -458,7 +491,38 @@ def _normalize_config_sections(config: dict[str, Any]) -> dict[str, Any]:
 
     _normalize_internship_salary_filter(config)
     _normalize_legacy_send_windows(config)
+    _normalize_delivery_cooldown(config)
     return remove_retired_collection_settings(config)
+
+
+def _normalize_delivery_cooldown(config: dict[str, Any]) -> None:
+    """Fall back to defaults for malformed delivery-cooldown minutes.
+
+    Hand-edited YAML can hold .inf/.nan, booleans, containers or integers too
+    large for float(); downstream float() + random.uniform + Event.wait would
+    crash on inf/huge values and silently skip the safety cooldown on nan.
+    Finite values keep working (numeric strings included) and are clamped to
+    the 0-240 minute range declared in the config schema.
+    """
+    collection = config.get("collection")
+    if not isinstance(collection, dict):
+        return
+    for field in ("delivery_cooldown_min_minutes", "delivery_cooldown_max_minutes"):
+        default = DEFAULTS["collection"][field]
+        value = collection.get(field, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            collection[field] = default
+            continue
+        try:
+            number = float(value)
+        except (ValueError, OverflowError):
+            collection[field] = default
+            continue
+        if not math.isfinite(number):
+            collection[field] = default
+            continue
+        clamped = min(max(number, 0.0), 240.0)
+        collection[field] = int(clamped) if clamped.is_integer() else clamped
 
 
 def _normalize_legacy_send_windows(config: dict[str, Any]) -> None:

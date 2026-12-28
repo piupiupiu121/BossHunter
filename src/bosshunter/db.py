@@ -2,8 +2,11 @@
 
 import json
 import os
+import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,7 @@ DB_PATH = Path("./data/bosshunter.db")
 MAX_JOB_IDS = 1000
 DELETION_PROTECTED_STATUSES = {"sent", "replied", "resume_sent", "needs_resume", "follow_up_sent"}
 GREETING_ALLOWED_STATUSES = {"ready", "approved", "error"}
+DELIVERED_JOB_STATUSES = frozenset({"sent", "replied", "resume_sent", "needs_resume", "follow_up_sent"})
 REJECT_ALLOWED_STATUSES = {"ready", "approved", "error"}
 MANUAL_STATUS_TARGETS = {"ready", "filtered", "skipped", "rejected"}
 MANUAL_STATUS_PROTECTED = {"sent", "replied", "resume_sent", "needs_resume", "follow_up_sent"}
@@ -252,6 +256,22 @@ def job_exists(conn: sqlite3.Connection, job_id: str) -> bool:
     return row is not None
 
 
+def _normalize_source_platform(value: Any) -> str:
+    """Canonical platform key: scraped spellings such as ``" BOSS "`` or the
+    full-width ``"ＢＯＳＳ"`` name the same platform as ``"boss"``.  The write
+    path (``insert_job_if_new``) and the dedup lookup must agree on this, or a
+    row stored under a malformed spelling is never recognised as a duplicate.
+    """
+    normalized = unicodedata.normalize("NFKC", str(value or "boss")).strip().lower()
+    return normalized or "boss"
+
+
+def _normalize_source_job_id(value: Any) -> str:
+    """Canonical source id: surrounding whitespace is scrape noise, but case
+    is preserved because platform id tokens may be case-sensitive."""
+    return str(value or "").strip()
+
+
 def job_identity_exists(
     conn: sqlite3.Connection,
     source_platform: str,
@@ -260,10 +280,11 @@ def job_identity_exists(
     legacy_job_id: str | None = None,
 ) -> bool:
     """Check a platform identity while retaining old BOSS id compatibility."""
-    source_platform = str(source_platform or "boss").strip() or "boss"
-    source_job_id = str(source_job_id or "").strip()
+    source_platform = _normalize_source_platform(source_platform)
+    source_job_id = _normalize_source_job_id(source_job_id)
+    legacy_id = str(legacy_job_id or "").strip()
     if not source_job_id:
-        return bool(legacy_job_id and job_exists(conn, str(legacy_job_id)))
+        return bool(legacy_id and job_exists(conn, legacy_id))
     row = conn.execute(
         "SELECT 1 FROM jobs WHERE source_platform = ? AND source_job_id = ? LIMIT 1",
         (source_platform, source_job_id),
@@ -271,8 +292,77 @@ def job_identity_exists(
     if row is not None:
         return True
     if source_platform == "boss":
-        fallback_id = str(legacy_job_id or source_job_id)
-        return job_exists(conn, fallback_id)
+        return job_exists(conn, legacy_id or source_job_id)
+    return False
+
+
+@lru_cache(maxsize=8192)
+def _normalize_cross_platform_text(value: str) -> str:
+    """Normalize company/title for cross-platform comparison.
+
+    Platforms render the same posting with different width, case and
+    spacing (e.g. ``ＡＢＣ 科技`` vs ``abc科技``); those differences must
+    not defeat duplicate-delivery protection. Anything beyond that
+    (company suffixes, title decorations) is left alone so distinct
+    postings are not merged on a guess.
+    """
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[\s\u200b-\u200d\ufeff]+", "", normalized)
+
+
+def _normalize_cross_platform_city(value: Any) -> str:
+    city = _normalize_cross_platform_text(str(value or ""))
+    city = re.split(r"[·\-/（(]", city, maxsplit=1)[0]
+    if len(city) > 2 and city.endswith("市"):
+        city = city[:-1]
+    return city
+
+
+def cross_platform_delivered_duplicate_exists(
+    conn: sqlite3.Connection,
+    *,
+    source_platform: Any,
+    company: Any,
+    title: Any,
+    city: Any = "",
+    exclude_job_id: str | None = None,
+) -> bool:
+    """True when the same posting was already delivered via another platform.
+
+    Identity dedup (``job_identity_exists``) is per platform, so the same
+    company/title collected from a second platform looks brand new and
+    would be greeted/applied to again. Only an already-delivered match
+    (sent or beyond) blocks: an undelivered copy on another platform is
+    still a legitimate candidate, and a different city is a distinct
+    posting. Blank company/title never matches, so malformed rows cannot
+    block unrelated jobs. A delivered row counts even in the recycle
+    bin -- recycling it does not undo the delivery.
+    """
+    company_key = _normalize_cross_platform_text(str(company or ""))
+    title_key = _normalize_cross_platform_text(str(title or ""))
+    if not company_key or not title_key:
+        return False
+    platform = str(source_platform or "boss").strip().casefold() or "boss"
+    city_key = _normalize_cross_platform_city(city)
+    placeholders = ",".join("?" for _ in DELIVERED_JOB_STATUSES)
+    rows = conn.execute(
+        f"SELECT id, source_platform, company, title, city FROM jobs WHERE status IN ({placeholders})",
+        sorted(DELIVERED_JOB_STATUSES),
+    ).fetchall()
+    for row in rows:
+        if exclude_job_id is not None and str(row["id"]) == exclude_job_id:
+            continue
+        other_platform = str(row["source_platform"] or "boss").strip().casefold() or "boss"
+        if other_platform == platform:
+            continue
+        if _normalize_cross_platform_text(str(row["company"] or "")) != company_key:
+            continue
+        if _normalize_cross_platform_text(str(row["title"] or "")) != title_key:
+            continue
+        other_city = _normalize_cross_platform_city(row["city"])
+        if city_key and other_city and city_key != other_city:
+            continue
+        return True
     return False
 
 
@@ -553,8 +643,9 @@ def insert_job_if_new(
     table consistent without forcing every caller to plumb a Rules
     instance.
     """
+    source_platform = _normalize_source_platform(job.get("source_platform"))
     values = {
-        "id": str(job.get("id") or ""),
+        "id": str(job.get("id") or "").strip(),
         "title": str(job.get("title") or ""),
         "company": str(job.get("company") or ""),
         "salary": job.get("salary", ""),
@@ -573,13 +664,16 @@ def insert_job_if_new(
         "company_size": job.get("company_size", ""),
         "company_industry": job.get("company_industry", ""),
         "url": job.get("url", ""),
-        "source_platform": str(job.get("source_platform") or "boss"),
-        "source_job_id": str(job.get("source_job_id") or "") or None,
+        "source_platform": source_platform,
+        # A whitespace-only id is missing, not a dedup key: storing it
+        # verbatim would both evade the identity lookup and sit outside the
+        # unique index (which excludes TRIM(source_job_id) = '').
+        "source_job_id": _normalize_source_job_id(job.get("source_job_id")) or None,
         "source_keyword": job.get("source_keyword", ""),
         "source_city_code": job.get("source_city_code", ""),
         "employment_source": (
             BOSS_INTERNSHIP_CARD
-            if str(job.get("source_platform") or "boss") == "boss"
+            if source_platform == "boss"
             and job.get("employment_source") == BOSS_INTERNSHIP_CARD
             else None
         ),
@@ -1235,7 +1329,19 @@ def get_jobs_ready_to_send(
           ))
         ORDER BY score DESC
     """).fetchall()
-    return [dict(row) for row in rows]
+    # A copy collected before the same posting was delivered through
+    # another platform must not be greeted a second time.
+    return [
+        job for job in (dict(row) for row in rows)
+        if not cross_platform_delivered_duplicate_exists(
+            conn,
+            source_platform=job.get("source_platform"),
+            company=job.get("company"),
+            title=job.get("title"),
+            city=job.get("city"),
+            exclude_job_id=str(job["id"]),
+        )
+    ]
 
 
 def get_jobs_with_send_errors(conn: sqlite3.Connection) -> list[dict]:
@@ -1732,9 +1838,8 @@ def get_daily_activity(conn: sqlite3.Connection, days: int = 7) -> list[dict]:
         SELECT date(h.created_at) as day, h.action, COUNT(*) as cnt
         FROM history h
         JOIN jobs j ON h.job_id = j.id
-        WHERE h.created_at >= date('now', ?)
-          AND h.created_at < date('now', '+1 day')
-          AND date(h.created_at) IS NOT NULL
+        WHERE date(h.created_at) >= date('now', ?)
+          AND date(h.created_at) <= date('now')
           AND j.deleted_at IS NULL
         GROUP BY date(h.created_at), h.action
         ORDER BY day DESC
@@ -1936,7 +2041,8 @@ def get_collected_combos(conn: sqlite3.Connection, source: str, within_hours: in
     if within_hours is not None:
         rows = conn.execute(
             "SELECT city, keyword FROM collect_progress "
-            "WHERE source = ? AND finished_at >= datetime('now', ?)",
+            "WHERE source = ? AND datetime(finished_at) >= datetime('now', ?) "
+            "AND datetime(finished_at) <= datetime('now')",
             (source, f"-{int(within_hours)} hours"),
         ).fetchall()
     else:
@@ -2025,7 +2131,8 @@ def get_page_progress(
         row = conn.execute(
             "SELECT page FROM collect_progress_page "
             "WHERE source = ? AND city = ? AND keyword = ? "
-            "AND finished_at >= datetime('now', ?)",
+            "AND datetime(finished_at) >= datetime('now', ?) "
+            "AND datetime(finished_at) <= datetime('now')",
             (source, city, keyword, f"-{int(within_hours)} hours"),
         ).fetchone()
     else:

@@ -1,8 +1,10 @@
 """AI Resume - Generate tailored resume for specific jobs."""
 
+import hashlib
 import json
 import math
 import re
+import unicodedata
 from collections import Counter
 from difflib import SequenceMatcher
 from html import unescape
@@ -239,9 +241,13 @@ FACT_TOKEN_PATTERNS = [
     re.compile(r"https?://[^\s)>）】]+", re.I),
     re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)"),
     re.compile(r"(?<!\d)(?:19|20)\d{2}(?:[./年-](?:0?[1-9]|1[0-2]))?(?:[./月-](?:0?[1-9]|[12]\d|3[01]))?(?:日)?(?!\d)"),
+    # \w includes CJK characters, so \w boundaries would miss quantified
+    # facts glued to Chinese prose (5年经验, 带领10人团队, 增长91%至…).
+    # Only ASCII identifier characters block a match, which still keeps
+    # numbers inside identifiers such as 15KPI or Python3年 out.
     re.compile(
-        r"(?<![\w.])\d+(?:\.\d+)?(?:\s*[-~至到]\s*\d+(?:\.\d+)?)?\s*"
-        r"(?:%|％|年|个月|月|天|人|次|篇|万|亿|元|K|k|W|w|倍|\+)(?!\w)"
+        r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?:\s*[-~至到]\s*\d+(?:\.\d+)?)?\s*\+?\s*"
+        r"(?:%|％|年|个月|月|天|人|次|篇|万|亿|元|K|k|W|w|倍|\+)(?![A-Za-z0-9_])"
     ),
 ]
 
@@ -514,6 +520,28 @@ def _strip_completion_marker(markdown_text: str) -> tuple[str | None, str | None
     return f"{body}\n", marker_issue
 
 
+def _normalize_role_keyword_text(text: str) -> str:
+    """Fold full-width/case variants so ＡＩ, ai and AI match alike."""
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _role_keyword_present(normalized_text: str, token: str) -> bool:
+    """Match a role keyword in already-normalized text.
+
+    Pure ASCII tokens (AI, PR, AIGC) must not be flanked by ASCII letters
+    or digits, so PRODUCT/MAINTENANCE do not count as PR/AI roles while
+    AI产品经理 and PR经理 still match. Chinese tokens keep substring
+    matching, as before.
+    """
+    normalized_token = _normalize_role_keyword_text(token)
+    if normalized_token.isascii() and normalized_token.isalnum():
+        return re.search(
+            rf"(?<![a-z0-9]){re.escape(normalized_token)}(?![a-z0-9])",
+            normalized_text,
+        ) is not None
+    return normalized_token in normalized_text
+
+
 def _find_resume_quality_issues(
     markdown_text: str,
     base_resume: str,
@@ -546,10 +574,13 @@ def _find_resume_quality_issues(
         issues.append("生成结果与原始简历几乎一致，定制化不足")
 
     if job:
-        job_text = " ".join(str(job.get(key) or "") for key in ("title", "company", "company_industry", "jd"))
+        job_text = _normalize_role_keyword_text(
+            " ".join(str(job.get(key) or "") for key in ("title", "company", "company_industry", "jd"))
+        )
+        resume_text = _normalize_role_keyword_text(markdown_text)
         for group in ROLE_KEYWORD_GROUPS:
-            if any(token in job_text for token in group["triggers"]):
-                if not any(token in markdown_text for token in group["required"]):
+            if any(_role_keyword_present(job_text, token) for token in group["triggers"]):
+                if not any(_role_keyword_present(resume_text, token) for token in group["required"]):
                     issues.append(f"未体现岗位关键词方向：{group['name']}")
 
     return issues
@@ -876,7 +907,14 @@ def _render_pdf(markdown_text: str, output_path: Path) -> bool:
     If Chrome is unavailable, keep the UTF-8 Markdown instead of producing a
     PDF with missing CJK glyphs through a font-less fallback renderer.
     """
-    full_html = _resume_html(markdown_text)
+    try:
+        full_html = _resume_html(markdown_text)
+    except Exception:
+        # Malformed model Markdown (e.g. thousands of nested blockquote
+        # markers) makes markdown2 recurse until RecursionError. Degrade
+        # like any other render failure so callers keep the Markdown
+        # instead of crashing generation.
+        return False
 
     # Strategy 1: Use Chrome CDP to print PDF (preferred, no extra deps)
     if _render_pdf_via_cdp(full_html, output_path):
@@ -897,7 +935,13 @@ def _png_dimensions(path: Path) -> tuple[int, int] | None:
 
 def _render_png(markdown_text: str, output_path: Path) -> bool:
     """Render an A4 PNG from the same editable Markdown source."""
-    return _render_png_via_cdp(_resume_html(markdown_text, image_mode=True), output_path)
+    try:
+        html_content = _resume_html(markdown_text, image_mode=True)
+    except Exception:
+        # See _render_pdf: deeply nested model Markdown must degrade to a
+        # render failure, not escape as RecursionError.
+        return False
+    return _render_png_via_cdp(html_content, output_path)
 
 
 def _render_png_via_cdp(html_content: str, output_path: Path) -> bool:
@@ -991,10 +1035,33 @@ def _resume_generation_source(config: dict, fallback: str = "configured_ai") -> 
     return "deepseek" if "deepseek" in identity else fallback
 
 
+def _safe_resume_job_id(job_id: object) -> str:
+    """Encode a job id for use in an artifact filename.
+
+    Non-BOSS storage ids look like ``zhilian:123`` and platform-supplied ids
+    may contain path separators, so the raw id cannot go into a filename
+    (illegal on Windows, or escaping the output directory). Percent-encoding
+    keeps distinct ids on distinct stems, unlike stripping/replacing the
+    unsafe characters. Overlong ids are truncated with a digest of the full
+    id so the filename stays within filesystem limits without merging jobs
+    that differ only past the truncation point; the ``%~`` marker never
+    appears in a plain percent-encoding, so a truncated form cannot collide
+    with another job's literal encoded id.
+    """
+    from urllib.parse import quote
+
+    raw = str(job_id)
+    encoded = quote(raw, safe="-_", errors="surrogatepass")
+    if len(encoded) <= 64:
+        return encoded
+    digest = hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+    return f"{encoded[:45]}%~{digest}"
+
+
 def _safe_resume_basename(job: dict) -> str:
     safe_company = "".join(c for c in str(job.get("company") or "") if c not in r'\/:*?"<>|')[:20]
     safe_title = "".join(c for c in str(job.get("title") or "") if c not in r'\/:*?"<>|')[:20]
-    return f"{safe_company}_{safe_title}_{job['id']}"
+    return f"{safe_company}_{safe_title}_{_safe_resume_job_id(job['id'])}"
 
 
 def _save_resume_artifacts(

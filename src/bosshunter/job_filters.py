@@ -1,6 +1,7 @@
 """Shared job filtering helpers."""
 
 import re
+import unicodedata
 
 CITY_SEPARATOR = "·"
 
@@ -23,20 +24,43 @@ def city_base_name(city: str) -> str:
     return str(city or "").strip().split(CITY_SEPARATOR)[0].strip()
 
 
+def balanced_or_clause(clauses: list[str]) -> str:
+    """Join conditions with OR as a balanced tree instead of a flat chain.
+
+    SQLite parses ``a OR b OR c ...`` as a left-deep expression tree and
+    raises ``OperationalError: Expression tree is too large`` once the
+    chain passes its maximum depth (about 500 city values, or 1000
+    education values, in the export/search filters). Pairwise grouping
+    keeps the depth logarithmic, so long multi-select filter lists return
+    rows instead of crashing the query. Semantics are unchanged.
+    """
+    level = list(clauses)
+    if not level:
+        return "(1 = 0)"
+    while len(level) > 1:
+        level = [
+            f"({level[index]} OR {level[index + 1]})" if index + 1 < len(level) else level[index]
+            for index in range(0, len(level), 2)
+        ]
+    return level[0]
+
+
 def city_match_clause(cities: list[str]) -> tuple[str, list[str]]:
     """Build a SQL condition matching whole cities, district-suffixed labels included."""
     clauses: list[str] = []
     params: list[str] = []
+    seen: set[str] = set()
     for city in cities:
         base = city_base_name(city)
-        if not base:
+        if not base or base in seen:
             continue
+        seen.add(base)
         escaped = _escape_like(base)
-        clauses.append("TRIM(COALESCE(city, '')) = ? OR TRIM(COALESCE(city, '')) LIKE ? ESCAPE '\\'")
+        clauses.append("(TRIM(COALESCE(city, '')) = ? OR TRIM(COALESCE(city, '')) LIKE ? ESCAPE '\\')")
         params.extend([base, f"{escaped}{CITY_SEPARATOR}%"])
     if not clauses:
         return "(1 = 0)", []
-    return f"({' OR '.join(clauses)})", params
+    return balanced_or_clause(clauses), params
 
 
 HR_ACTIVITY_FILTERS = {"", "1d", "3d", "7d", "30d", "unknown"}
@@ -103,20 +127,127 @@ def _normalized_rules(rules: object) -> list[str]:
     return normalized
 
 
+# A deal-breaker occurrence the JD explicitly negates （非外包/无驻场/
+# 不要求硕士/无需3年经验/不在上海/no outsourcing/是否外包：否） describes
+# the job the user wants, not the deal breaker itself. Only clear,
+# immediately-adjacent negation counts; anything else still matches.
+_NEGATED_PREFIX_RE = re.compile(
+    r"(?:不强制要求|没有要求|不要求|未要求|不需要|无需|不需|不涉及|不包含|不含"
+    r"|不具备|不在|并非|不是|没有|不会|不|无|非)\s*(?:有|具备)?\s*$"
+    r"|(?:\bno|\bnot|\bwithout|\bnon[-\s]?)\s*$"
+)
+# 无非 = "merely"; 并非无/不无 = "actually has"; 不得不 = "have to".
+# These end in a negation character but affirm the keyword.
+_DOUBLE_NEGATION_PREFIX_RE = re.compile(
+    r"(?:无非|并非无|不是无|并非非|不是非|不无|不非|不得不|不能不|不会不)"
+    r"\s*(?:有|具备)?\s*$"
+)
+# 非硕士勿投 / 无外包经验勿投 / 非上海户籍勿投 state a hard requirement
+# for the keyword, not a negation of the job attribute.
+_REQUIREMENT_SUFFIX_RE = re.compile(
+    r"^\s*(?:学历|经验|户籍|户口|背景|者|人员|候选人){0,2}\s*"
+    r"(?:勿投|请勿|不要投|勿扰|不要应聘|请勿应聘)"
+)
+# Structured JD fields: 是否外包：否 / 驻场要求：无. The closing
+# punctuation requirement keeps 外包：无经验要求 (an outsourcing job
+# with no experience requirement) matching.
+_NEGATED_SUFFIX_RE = re.compile(
+    r"^\s*(?:要求)?\s*[:：]\s*(?:无|否|不是|非)\s*(?:$|[，。；;、）)\]】])"
+)
+
+
+def _occurrence_is_negated(text_lower: str, start: int, end: int) -> bool:
+    prefix = text_lower[:start]
+    suffix = text_lower[end:]
+    if _REQUIREMENT_SUFFIX_RE.match(suffix):
+        return False
+    if _NEGATED_SUFFIX_RE.match(suffix):
+        return True
+    if _DOUBLE_NEGATION_PREFIX_RE.search(prefix):
+        return False
+    return bool(_NEGATED_PREFIX_RE.search(prefix))
+
+
 def matching_deal_breaker(text: str, deal_breakers: list[str]) -> str | None:
-    """Return the first deal-breaker keyword found in text."""
+    """Return the first deal-breaker keyword found in text.
+
+    Occurrences the text explicitly negates （非外包/无驻场/不要求硕士）
+    do not count, but a single non-negated occurrence still matches.
+    """
     text_lower = text.lower()
     for keyword in _normalized_rules(deal_breakers):
-        if keyword.lower() in text_lower:
-            return keyword
+        keyword_lower = keyword.lower()
+        start = text_lower.find(keyword_lower)
+        while start != -1:
+            if not _occurrence_is_negated(
+                text_lower, start, start + len(keyword_lower)
+            ):
+                return keyword
+            start = text_lower.find(keyword_lower, start + 1)
     return None
 
 
+_ZERO_WIDTH_RE = re.compile("[\u200b\u200c\u200d\ufeff]")
+# 法定组织形式后缀（长者优先）：全称与平台简称的核心名比较时剥离。
+_LEGAL_SUFFIXES = (
+    "有限责任公司", "股份有限公司", "集团有限公司", "有限公司", "股份公司",
+    "分公司", "集团", "公司",
+    "incorporated", "corporation", "company", "limited",
+    "inc", "corp", "llc", "ltd", "plc", "gmbh", "co",
+)
+# 尾部括号里的分支机构标注，如「某科技（成都分公司）」归属母公司核心名。
+_BRANCH_PAREN_RE = re.compile(r"[(【\[][^)】\]]*(?:分公司|分部|办事处|分行)[)】\]]$")
+
+
+def _normalized_company_name(value: object) -> str:
+    """NFKC 统一全/半角与括号宽度，去掉全部空白与零宽字符后大小写折叠。"""
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return re.sub(r"\s+", "", _ZERO_WIDTH_RE.sub("", text))
+
+
+def _company_core_name(normalized: str) -> str:
+    """Strip trailing legal-form/branch suffixes, leaving the core name."""
+    core = normalized.rstrip(".,，。;；")
+    while core:
+        stripped = _BRANCH_PAREN_RE.sub("", core).rstrip(".,，。;；")
+        if stripped != core and stripped:
+            core = stripped
+            continue
+        for suffix in _LEGAL_SUFFIXES:
+            # 英文后缀要求剩余核心至少 2 字符，避免把 Zinc 剥成 z 之类误判。
+            min_core = 2 if suffix.isascii() else 1
+            if core.endswith(suffix) and len(core) - len(suffix) >= min_core:
+                core = core[: -len(suffix)].rstrip(".,，。;；")
+                break
+        else:
+            return core
+    return core
+
+
 def matching_blocked_company(company: str, blocked_companies: list[str]) -> str | None:
-    """Return the first blocked-company rule contained in a company name."""
-    company_lower = str(company or "").strip().lower()
+    """Return the first blocked-company rule contained in a company name.
+
+    Matching is done on NFKC/whitespace-normalized names so full-width,
+    bracket-width and spacing variants cannot slip past the blacklist.
+    A rule written as the full legal name (``某科技有限公司``) also matches
+    the short platform name (``某科技``) when their core names — legal-form
+    and branch suffixes stripped — are exactly equal; core comparison is
+    equality-only, never substring, so similarly named companies are safe.
+    """
+    company_normalized = _normalized_company_name(company)
+    if not company_normalized:
+        return None
+    company_core = _company_core_name(company_normalized)
     for rule in _normalized_rules(blocked_companies):
-        if rule.lower() in company_lower:
+        rule_normalized = _normalized_company_name(rule)
+        if not rule_normalized:
+            continue
+        if rule_normalized in company_normalized:
+            return rule
+        rule_core = _company_core_name(rule_normalized)
+        if rule_core and rule_core == company_core and (
+            rule_core != rule_normalized or company_core != company_normalized
+        ):
             return rule
     return None
 
@@ -193,12 +324,12 @@ _NON_MONTHLY_UNIT_RE = re.compile(
 )
 _YEARLY_RE = re.compile(r"[/／]\s*(?:年|12\s*个月)|年薪")
 _K_RANGE_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*[kK]?\s*[-~～—–−至]\s*(\d+(?:\.\d+)?)\s*[kK](?![A-Za-z0-9_])"
+    r"(\d+(?:\.\d+)?)\s*[kK]?\s*[-~～—–−至到]\s*(\d+(?:\.\d+)?)\s*[kK](?![A-Za-z0-9_])"
 )
 _K_SINGLE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[kK](?![A-Za-z0-9_])")
 _CN_RANGE_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(千|万|[wW](?![A-Za-z0-9_]))?\s*(元)?"
-    r"\s*[-~～—–−至]\s*"
+    r"\s*[-~～—–−至到]\s*"
     r"(\d+(?:\.\d+)?)\s*(千|万|[wW](?![A-Za-z0-9_]))?\s*(元)?"
 )
 _CN_SINGLE_RE = re.compile(

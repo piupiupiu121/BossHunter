@@ -471,14 +471,29 @@ def _detect_rejection(messages: list[dict]) -> bool:
     """Check if HR is rejecting in messages AFTER user's last reply."""
     rejection_keywords = ["不合适", "不匹配", "不太合适", "暂时没有", "不符合", "不太符合",
                           "很遗憾", "无法推进", "不考虑", "已招满", "岗位已关闭", "对不起"]
+    # Apologies for a late reply and "no problem for now" reuse rejection
+    # keywords without rejecting anyone; strip those phrases before scanning
+    # so they cannot mask a real rejection elsewhere in the same message.
+    benign_phrases = [
+        "暂时没有其他问题", "暂时没有问题", "暂时没有疑问",
+        "对不起回复晚了", "对不起回复迟了", "对不起回复慢了",
+        "对不起让您久等了", "对不起让你久等了", "对不起久等了",
+        "对不起没及时回复", "对不起未能及时回复",
+        "对不起刚才在开会", "对不起刚才在忙",
+        "很遗憾没能及时回复", "很遗憾未能及时回复", "很遗憾回复晚了",
+    ]
     # Only check HR messages after my last reply
     hr_msgs_after = _get_hr_messages_after_last_reply(messages)
     for msg in hr_msgs_after:
         text = msg["text"]
         if _looks_like_non_rejection_action_card(text):
             continue
+        remaining = str(text or "")
+        for phrase in benign_phrases:
+            pattern = r"[\s，,。.!！~～…]*".join(re.escape(char) for char in phrase)
+            remaining = re.sub(pattern, "", remaining)
         for kw in rejection_keywords:
-            if kw in text:
+            if kw in remaining:
                 return True
     return False
 
@@ -922,12 +937,64 @@ def _generate_auto_reply(messages: list[dict], job: dict, config: dict) -> str |
 2. 语气像真人在手机上打字，不要太正式
 3. 字数控制在30-100字
 4. 不要重复之前已经说过的内容
-5. 如果HR在约面试时间，积极配合
+5. 涉及薪资数字、到岗/入职日期、面试时间或offer时不要承诺或确认具体数字和时间，只表示需要确认后再回复
 6. 不要捏造经历或头衔
 
 请直接输出回复文本，不要加任何标记。"""
 
     return _call_claude(prompt, config)
+
+
+# Topics the model cannot settle on the user's behalf: the prompt carries no
+# salary expectation, start date, or calendar availability, so any answer
+# would be invented. Replies on these topics are held for manual confirmation
+# even when automatic replies are enabled.
+_COMMITMENT_TOPIC_PATTERNS = (
+    re.compile(r"薪资|薪酬|工资|月薪|年薪|待遇"),
+    re.compile(r"到岗|入职|能来上班|开始上班"),
+    re.compile(
+        r"面试.{0,10}(?:时间|安排|方便|参加|几点|明天|后天|下周|上午|下午|晚上|周[一二三四五六日天]|\d)"
+        r"|(?:明天|后天|下周|本周|上午|下午|晚上|周[一二三四五六日天]|\d+\s*点|\d+:\d+).{0,10}面试"
+        r"|约.{0,6}面试|面试邀约"
+    ),
+    re.compile(r"offer|录用|签合同|劳动合同", re.IGNORECASE),
+)
+
+# Explicit commitments volunteered in the generated reply itself, even when
+# HR only asked something innocuous.
+_COMMITMENT_REPLY_PATTERNS = (
+    re.compile(
+        r"(?:期望|希望|最低|接受|月薪|薪资|工资|年薪).{0,10}\d+(?:\.\d+)?\s*(?:[kK]|万|千|元)"
+        r"|\d+(?:\.\d+)?\s*(?:[kK]|万).{0,8}(?:可以|接受|没问题)"
+    ),
+    re.compile(
+        r"(?:明天|后天|下周|本周|本月|下月|随时|周[一二三四五六日天]|\d+\s*[号日月]).{0,10}(?:到岗|入职|上班)"
+        r"|(?:可以|能|能够|没问题).{0,8}(?:到岗|入职)"
+        r"|(?:到岗|入职)时间.{0,8}(?:可以|没问题|确定)"
+    ),
+    re.compile(
+        r"准时参加|(?:会|能|可以|一定).{0,6}参加面试"
+        r"|面试.{0,8}(?:可以|没问题|方便|准时)"
+        r"|(?:明天|后天|下周|周[一二三四五六日天]|\d+\s*点|\d+:\d+).{0,12}(?:面试|到场)"
+    ),
+    re.compile(r"接受.{0,6}(?:offer|录用|合同)|(?:可以|同意).{0,6}签合同", re.IGNORECASE),
+)
+
+
+def _auto_reply_needs_manual_confirmation(messages: list[dict], reply: str) -> bool:
+    """Hold commitment-laden auto replies for the user instead of sending.
+
+    A short affirmative ("方便的") is a commitment when HR just proposed an
+    interview time or asked about salary/start date, so a sensitive topic in
+    the unanswered HR turn holds the reply regardless of its wording; an
+    explicit commitment in the reply text holds it on its own.
+    """
+    hr_text = "\n".join(
+        str(msg.get("text", "")) for msg in _get_hr_messages_after_last_reply(messages)
+    )
+    if any(pattern.search(hr_text) for pattern in _COMMITMENT_TOPIC_PATTERNS):
+        return True
+    return any(pattern.search(reply or "") for pattern in _COMMITMENT_REPLY_PATTERNS)
 
 
 def _send_message_in_chat(target_id: str, message: str, config: dict | None = None) -> bool:
@@ -1597,8 +1664,8 @@ def _handle_conversation(job: dict, config: dict, conversation: dict | None = No
 
     Returns action taken: 'stopped', 'recorded_user_reply', 'skipped_user_replied',
     'recorded_resume_sent', 'skipped_unverified_resume_notice',
-    'skipped_existing_resume', 'rejected', 'needs_resume', 'auto_replied',
-    or 'failed'.
+    'skipped_no_new_hr_message', 'skipped_existing_resume', 'rejected',
+    'needs_resume', 'auto_replied', or 'failed'.
     """
     if stop_requested(config):
         return "stopped"
@@ -1703,6 +1770,16 @@ def _handle_conversation(job: dict, config: dict, conversation: dict | None = No
         _record_resume_notice_check(job["id"], conversation)
         close_tab(target_id)
         return "skipped_unverified_resume_notice"
+
+    # A chat-list preview (or an unread badge) is only a candidate signal.
+    # If the full thread has no HR message after our last reply -- an empty
+    # extraction, system cards only, or bubbles whose direction could not be
+    # confirmed -- there is nothing to answer. Never invent a reply (let
+    # alone auto-send one) to a message that was never verified.
+    if not _get_hr_messages_after_last_reply(messages):
+        console.print("[dim]    完整会话中无HR新消息，跳过回复生成[/dim]")
+        close_tab(target_id)
+        return "skipped_no_new_hr_message"
 
     db = get_db()
     existing_pending_reply = _has_existing_pending_reply(db, job["id"], messages)
@@ -1869,11 +1946,19 @@ def _handle_conversation(job: dict, config: dict, conversation: dict | None = No
 
     console.print(f"[dim]    回复内容: {escape(reply[:80])}...[/dim]")
 
-    if not config.get("monitor", {}).get("auto_reply_hr_questions", False):
+    needs_manual_confirmation = _auto_reply_needs_manual_confirmation(messages, reply)
+    if needs_manual_confirmation or not config.get("monitor", {}).get(
+        "auto_reply_hr_questions", False
+    ):
         if stop_requested(config):
             close_tab(target_id)
             return "stopped"
-        console.print("[yellow]    已生成回复建议，等待监测执行中确认[/yellow]")
+        if needs_manual_confirmation:
+            console.print(
+                "[yellow]    回复涉及薪资/到岗/面试时间等承诺，未自动发送，等待手动确认[/yellow]"
+            )
+        else:
+            console.print("[yellow]    已生成回复建议，等待监测执行中确认[/yellow]")
         db = get_db()
         add_history(
             db,
@@ -2320,6 +2405,7 @@ def monitor_and_send_resumes(config: dict) -> dict:
                 "recorded_user_reply",
                 "recorded_resume_sent",
                 "skipped_unverified_resume_notice",
+                "skipped_no_new_hr_message",
                 "skipped_user_replied",
                 "skipped_existing_resume",
                 "skipped_existing_pending",

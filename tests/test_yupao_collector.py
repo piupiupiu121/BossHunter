@@ -160,6 +160,23 @@ def test_blocked_pages_never_persist_or_navigate_further(page, reason):
     assert not saved and len(pages.opened) == 1 and pages.closed == ["our-tab"]
 
 
+def test_risk_and_login_words_in_usable_pages_do_not_block_collection():
+    # A captcha-domain job legitimately mentions 安全验证/滑动验证 in its
+    # title and JD, and 请先登录OA is an onboarding instruction, not a
+    # login wall: pages that already show the requested listing/detail
+    # must not be misread as a risk or login interstitial.
+    pages, saved = Pages(), []
+    pages.listing["body"] = "安全验证工程师\n搜索职位"
+    pages.detail["heading"] = "安全验证工程师"
+    pages.detail["body"] = pages.detail["body"].replace(
+        "量化研究员", "安全验证工程师",
+    ).replace(
+        "维护因子模型", "负责滑动验证与人机验证产品，入职后请先登录OA系统",
+    )
+    assert run(pages, hooks(saved)).status == "completed"
+    assert [job.title for job in saved] == ["安全验证工程师"]
+
+
 def test_filled_banner_skips_only_the_closed_job():
     pages, saved, skipped = Pages(), [], []
     first = dict(pages.detail)
@@ -328,6 +345,19 @@ def test_detail_education_ignores_negated_degrees(jd, expected):
     ("上海", "广东省深圳市南山区", "广东省深圳市南山区"),
     # A city name inside a street/building name is not the job's city.
     ("深圳", "广州市深圳大厦", "广州市深圳大厦"),
+    # A leading street named after another city (南京东路/北京路/广州大道
+    # exist in many cities) must not pass the location filter for that city;
+    # the explicit 市-suffixed city later in the address is the real one.
+    ("南京", "南京东路，上海市黄浦区", "南京东路，上海市黄浦区"),
+    ("全国", "南京东路，上海市黄浦区", "上海"),
+    ("北京", "北京路，广州市越秀区", "北京路，广州市越秀区"),
+    ("全国", "北京西路，广州市越秀区", "广州"),
+    ("广州", "广州大道南，深圳市福田区", "广州大道南，深圳市福田区"),
+    # Legitimate bare prefixes still match: district names starting with a
+    # direction character, and a 市-suffixed city before a foreign street.
+    ("北京", "北京东城区", "北京"),
+    ("杭州", "杭州西湖区", "杭州"),
+    ("南京", "南京市北京东路", "南京"),
 ])
 def test_parse_detail_province_prefixed_address_city(city, address, expected):
     page = {
@@ -339,3 +369,45 @@ def test_parse_detail_province_prefixed_address_city(city, address, expected):
     }
     candidate = parse_detail(page, city, KEYWORD, LINK)
     assert candidate.city == expected
+
+
+@pytest.mark.parametrize("tail,expected", [
+    ("任职要求：本科及以上学历，3年经验。", "本科"),
+    ("任职要求：学历要求：硕士，熟悉算法。", "硕士"),
+    ("任职要求：学历不限，经验优先。", "学历不限"),
+    ("任职要求：大专及以下勿投，需本科及以上学历。", "本科"),
+    ("任职要求：硕士学历优先，本科及以上学历即可。", "本科"),
+    # Incidental degree mentions after the opening are not requirements.
+    ("团队由博士领衔，服务本科院校客户。", ""),
+])
+def test_detail_education_requirement_after_long_duties(tail, expected):
+    duties = "岗位职责：" + "负责系统开发与维护，参与需求评审、联调与上线。" * 6
+    assert len(duties) > 100
+    page = {
+        "heading": "工程师", "company": "示例公司",
+        "body": f"职位详情\n{duties}{tail}\n工作地址\n成都市\n公司名称\n示例公司\n",
+    }
+    candidate = parse_detail(page, "成都", "工程师", LINK)
+    assert candidate.education == expected
+
+
+@pytest.mark.parametrize("jd,expected", [
+    # Postposed negation: the rejected degree precedes the negation verb.
+    ("大专学历不接受，需本科及以上学历。负责开发。", "本科"),
+    ("博士后不招，本科学历即可。负责数据标注。", "本科"),
+    ("硕士学历不要求，本科即可。负责运营。", "本科"),
+    ("本科不作要求，大专及以上即可。负责销售。", "大专"),
+    ("大专学历者请勿投递，需本科。负责开发。", "本科"),
+    ("本科以下不考虑，需硕士学历。负责研究。", "硕士"),
+    # Guards: the negation targets something else, or 非 inverts it.
+    ("非本科不招。负责开发。", "本科"),
+    ("本科学历不要求工作经验。负责开发。", "本科"),
+    ("本科不接受应届生投递。负责开发。", "本科"),
+])
+def test_detail_education_ignores_postposed_negated_degrees(jd, expected):
+    page = {
+        "heading": "工程师", "company": "示例公司",
+        "body": f"职位详情\n{jd}\n工作地址\n成都市\n公司名称\n示例公司\n",
+    }
+    candidate = parse_detail(page, "成都", "工程师", LINK)
+    assert candidate.education == expected

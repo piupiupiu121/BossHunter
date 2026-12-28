@@ -9,6 +9,7 @@ import random
 import re
 import socket
 import time
+import unicodedata
 from ipaddress import IPv6Address, IPv6Network, ip_address
 from dataclasses import dataclass, replace
 from typing import Any, Callable
@@ -273,6 +274,22 @@ def _filter_values(value: Any) -> list[str]:
     return result
 
 
+# Range separators people actually type/copy for labels like "100-499人":
+# en/em dashes, tildes, minus signs and 至/到 between digits. Without folding
+# these (plus full-width digits and stray spaces from a Chinese IME) to the
+# documented label, the filter was silently dropped and the search ran
+# unfiltered.
+_FILTER_RANGE_SEPARATOR = re.compile(r"[‐‑‒–—―−~～]|(?<=[0-9])[至到](?=[0-9])")
+_FILTER_INVISIBLE = re.compile(r"[\u200b-\u200f\ufeff]")
+
+
+def _canonical_filter_label(value: str) -> str:
+    folded = unicodedata.normalize("NFKC", value)
+    folded = _FILTER_INVISIBLE.sub("", folded)
+    folded = _FILTER_RANGE_SEPARATOR.sub("-", folded)
+    return re.sub(r"\s+", "", folded).casefold()
+
+
 def normalize_boss_search_filters(filters: Any) -> dict[str, list[str]]:
     """Keep only documented BOSS filter labels and numeric industry codes."""
     if not isinstance(filters, dict):
@@ -281,9 +298,25 @@ def normalize_boss_search_filters(filters: Any) -> dict[str, list[str]]:
     for key in BOSS_FILTER_PARAMS:
         values = _filter_values(filters.get(key))
         if key == "industry":
-            values = [value for value in values if re.fullmatch(r"\d{1,12}", value)]
+            # NFKC turns full-width digits into the real ASCII code; the
+            # [0-9] class then rejects other Unicode digits that \d would
+            # have passed through to be percent-encoded as garbage codes.
+            values = [
+                code for code in (unicodedata.normalize("NFKC", value) for value in values)
+                if re.fullmatch(r"[0-9]{1,12}", code)
+            ]
         else:
-            values = [value for value in values if value in BOSS_FILTER_OPTIONS[key]]
+            lookup = {
+                _canonical_filter_label(label): label
+                for label in BOSS_FILTER_OPTIONS[key]
+            }
+            values = [
+                lookup[canonical]
+                for value in values
+                if (canonical := _canonical_filter_label(value)) in lookup
+            ]
+        # Variants of one label/code collapse to a single entry.
+        values = list(dict.fromkeys(values))
         if values:
             normalized[key] = values
     return normalized
@@ -338,16 +371,30 @@ JS_EXTRACT_LIST = """
 })()
 """
 
-# HR activity labels shown on a BOSS detail card, e.g. 在线 / 刚刚活跃 / 3日内活跃 / 2周内活跃 / 两天内活跃 / 半年前活跃.
+# HR activity labels shown on a BOSS detail card, e.g. 在线 / 刚刚活跃 / 昨日活跃 / 2小时前活跃 /
+# 3日内活跃 / 近7天活跃 / 2周内活跃 / 两天内活跃 / 近半年活跃 / 半年前活跃 / 1年前活跃.
+# Keep this in step with parse_hr_active_days: a label the parser understands but this
+# pattern misses leaves hr_active empty when the card has no .boss-active-time node, so
+# the freshness filter treats it as unknown activity and lets stale HRs through.
 # One pattern feeds both the label extraction and the name clean-up in JS_EXTRACT_DETAIL (and the tests), so they cannot drift.
-HR_ACTIVE_PATTERN = "在线|刚刚活跃|今日活跃|本周活跃|本月活跃|半年前活跃|[0-9一二两三四五六七八九十]+(?:日|天|周|个?月)内活跃"
+HR_ACTIVE_PATTERN = (
+    "当前在线|在线|刚刚活跃|今日活跃|今天活跃|昨日活跃|昨天活跃|本周活跃|本月活跃|半年前活跃"
+    "|(?:近|最近)?半年(?:内)?活跃"
+    "|(?:近|最近)?[0-9一二两三四五六七八九十]+(?:分钟|小时|日|天|周|个?月|年)(?:内|前)?活跃"
+)
 
 JS_EXTRACT_DETAIL = """
 (() => {
     const info = {};
     info.title = document.querySelector('.info-primary .name h1')?.textContent?.trim()
         || document.querySelector('.name h1')?.textContent?.trim()
-        || document.title.split('-')[0]?.trim();
+        // document.title is "<岗位>招聘_<公司>招聘-BOSS直聘": keep only the
+        // job segment, never the whole page-title string with the company.
+        || (() => {
+            const segment = document.title.split('-')[0]?.split('_')[0]
+                ?.replace(/招聘$/, '').trim() || '';
+            return segment === 'BOSS直聘' ? '' : segment;
+        })();
     info.salary = document.querySelector('.info-primary .salary')?.textContent?.trim()
         || document.querySelector('.salary')?.textContent?.trim() || '';
     const tagItems = document.querySelectorAll('.info-primary .tag-list span');
@@ -414,13 +461,24 @@ JS_DETECT_COLLECTION_RISK = """
         '.geetest_panel, .captcha, [class*="captcha"], [id*="captcha"], iframe[src*="captcha"], iframe[src*="verify"]'
     );
     if (captcha) return JSON.stringify({risk: 'captcha', evidence: 'captcha_element'});
-    if (/captcha|security-check|\\/verify/i.test(url)) return JSON.stringify({risk: 'captcha', evidence: 'captcha_url'});
+    // Search terms may legitimately contain captcha/verify words (query=captcha),
+    // and filters may contain 403 or other error words. Only explicit error
+    // paths and status parameters indicate a captcha or blocked URL.
+    let pageUrl = null;
+    try { pageUrl = new URL(url); } catch (e) { pageUrl = null; }
+    const captchaPath = pageUrl
+        && /(?:^|\\/)(?:captcha|security-check|verify)(?:[-._\\/]|$)/i.test(pageUrl.pathname);
+    const captchaStatus = pageUrl && Array.from(pageUrl.searchParams).some(([key, value]) =>
+        /^(?:code|status|error|error_code|status_code)$/i.test(key)
+        && /^(?:captcha|security-check|verify)$/i.test(value)
+    );
+    if (captchaPath || captchaStatus) {
+        return JSON.stringify({risk: 'captcha', evidence: 'captcha_url'});
+    }
     if (/\\/web\\/user\\/(?:login|\\?ka=header-login)/i.test(url)) return JSON.stringify({risk: 'login_required', evidence: 'login_url'});
-    // Search filters may legitimately contain 403 or other error words.
-    // Only explicit error paths and status parameters indicate a blocked URL.
-    const pageUrl = new URL(url);
-    const blockedPath = /(?:^|\\/)(?:403|forbidden|access-denied)(?:\\/|$)/i.test(pageUrl.pathname);
-    const blockedStatus = Array.from(pageUrl.searchParams).some(([key, value]) =>
+    const blockedPath = pageUrl
+        && /(?:^|\\/)(?:403|forbidden|access-denied)(?:\\/|$)/i.test(pageUrl.pathname);
+    const blockedStatus = pageUrl && Array.from(pageUrl.searchParams).some(([key, value]) =>
         /^(?:code|status|error|error_code|status_code)$/i.test(key)
         && /^(?:403|forbidden|access-denied)$/i.test(value)
     );
@@ -442,6 +500,32 @@ JS_DETECT_COLLECTION_RISK = """
     return JSON.stringify({risk: null});
 })()
 """
+
+
+def _clean_detail_title(detail_title: object, candidate_title: str) -> str:
+    """Keep a polluted detail title from overwriting the list-card title.
+
+    When the detail h1 selectors miss, the extractor falls back to
+    ``document.title``, whose shape is ``<岗位>招聘_<公司>招聘-BOSS直聘``
+    (the company fallback in the same script relies on the
+    ``_<公司>招聘`` segment). The whole string -- or the generic
+    ``BOSS直聘`` shell title -- must not replace the clean list title:
+    the company segment would leak into deal-breaker / internship /
+    recruitment-type checks, storage and AI prompts. With no list title,
+    recover the job segment before the first ``_``. A real h1 title
+    (including bracketed directions) is kept, whitespace-collapsed.
+    """
+    candidate = " ".join(str(candidate_title or "").split())
+    if not isinstance(detail_title, str):
+        # A malformed payload field must not be str()-ed into a repr title.
+        return candidate
+    title = " ".join(detail_title.split())
+    if title == "BOSS直聘" or re.fullmatch(r".+_.+招聘", title):
+        if candidate:
+            return candidate
+        segment = re.sub(r"招聘$", "", title.split("_", 1)[0]).strip()
+        return "" if segment == "BOSS直聘" else segment
+    return title or candidate
 
 
 def generate_boss_job_id(url: str) -> str:
@@ -470,6 +554,23 @@ def _normalize_job_url(url: str) -> str:
     if not parts.path.startswith("/job_detail/"):
         return ""
     return parts.path + (f"?{parts.query}" if parts.query else "")
+
+
+def _detail_matches_candidate(detail: dict, candidate: JobCandidate) -> bool:
+    """True unless the detail tab actually rendered a different page.
+
+    JS_EXTRACT_DETAIL reports ``window.location.pathname``; a closed job can
+    redirect to another job (or home) and a stale tab can still show the
+    previous detail, whose JD would otherwise be saved under the list
+    job's id and URL. Extractors that omit the field keep the old behavior.
+    """
+    url = detail.get("url")
+    if url is None or (isinstance(url, str) and not url.strip()):
+        return True
+    if not isinstance(url, str):
+        return False
+    normalized = _normalize_job_url(url.strip())
+    return bool(normalized) and generate_boss_job_id(normalized) == candidate.source_job_id
 
 
 def _wait_or_stop(stop_event, seconds: float, sleep: Callable[[float], None] = time.sleep) -> bool:
@@ -1066,6 +1167,13 @@ class BossCollector:
                                 if page_failures >= failure_limit:
                                     return page_failure_stop()
                                 continue
+                            if not _detail_matches_candidate(detail, candidate):
+                                combo_complete = False
+                                page_failures += 1
+                                hooks.on_parse_failed("BOSS 详情页与列表岗位不一致，已跳过避免错记 JD")
+                                if page_failures >= failure_limit:
+                                    return page_failure_stop()
+                                continue
                             page_failures = 0
                             detail_salary_source = str(detail.get("salary") or "")
                             merged = self._merge_detail(candidate, detail, detail_url)
@@ -1130,10 +1238,15 @@ class BossCollector:
                     tracker.state["status"] = "interrupted"
                     publish()
             finally:
-                if detail_worker:
-                    self.browser.close_tab(detail_worker)
-                if worker_target:
-                    self.browser.close_tab(worker_target)
+                # Cleanup is best-effort and per-tab: a close that raises
+                # (browser runtime already gone) must neither leak the other
+                # tab nor replace the collection result/exception in flight.
+                for target in (detail_worker, worker_target):
+                    if target:
+                        try:
+                            self.browser.close_tab(target)
+                        except Exception:
+                            pass
         if not seen_jobs:
             if empty_shell_pages > 0:
                 return PlatformCollectionResult(
@@ -1207,7 +1320,7 @@ class BossCollector:
         return JobCandidate(
             platform="boss",
             source_job_id=candidate.source_job_id,
-            title=str(detail.get("title") or candidate.title).strip(),
+            title=_clean_detail_title(detail.get("title"), candidate.title),
             company=str(detail.get("company") or candidate.company).strip(),
             salary=str(detail.get("salary") or candidate.salary).strip(),
             city=candidate.city,

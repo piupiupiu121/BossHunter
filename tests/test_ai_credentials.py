@@ -848,6 +848,82 @@ class AnthropicCredentialTests(unittest.TestCase):
                 self.assertEqual(raised.exception.kind, kind)
                 self.assertNotIn("local-secret", str(raised.exception))
 
+    def test_normalized_ai_error_traceback_does_not_expose_credentials(self):
+        # AIRequestError promises no credentials/raw payloads, but chaining the
+        # provider exception puts its message (httpx includes the full request
+        # URL, SDK errors include the raw error body) into any logged traceback.
+        import traceback
+
+        import httpx
+
+        placeholders = ("PLACEHOLDER-PASSWORD", "PLACEHOLDER-TOKEN", "PLACEHOLDER-KEY")
+        request = httpx.Request(
+            "POST",
+            "https://user:PLACEHOLDER-PASSWORD@gateway.example/v1/chat/completions"
+            "?access_token=PLACEHOLDER-TOKEN",
+        )
+        openai_config = {
+            "ai": {
+                "provider": "openai_compatible",
+                "service": "custom",
+                "base_url": "https://gateway.example/v1",
+                "model": "reasoning-model",
+                "api_key": "PLACEHOLDER-KEY",
+            }
+        }
+        cases = []
+        unauthorized = httpx.Response(
+            401, request=request, json={"error": {"message": "bad key PLACEHOLDER-KEY"}}
+        )
+        with patch("bosshunter.ai.credentials.httpx.post", return_value=unauthorized):
+            with self.assertRaises(credentials.AIRequestError) as raised:
+                credentials.call_openai_compatible_text("prompt", openai_config, 256)
+        cases.append(raised.exception)
+
+        # Compatibility fallback exhausts its strategies and re-raises the
+        # stored provider error through the same normalization.
+        rejected = httpx.Response(
+            400,
+            request=request,
+            json={"error": {"message": "unsupported parameter: thinking PLACEHOLDER-KEY"}},
+        )
+        disabled_config = {"ai": {**openai_config["ai"], "thinking": "disabled"}}
+        with patch("bosshunter.ai.credentials.httpx.post", return_value=rejected):
+            with self.assertRaises(credentials.AIRequestError) as raised:
+                credentials.call_openai_compatible_text("prompt", disabled_config, 256)
+        cases.append(raised.exception)
+
+        def anthropic_error(message):
+            class Client:
+                def __init__(self, **kwargs):
+                    self.messages = self
+
+                def create(self, **kwargs):
+                    raise RuntimeError(message)
+
+            return Client
+
+        for thinking, message in (
+            (None, "401 error body echoes PLACEHOLDER-KEY"),
+            ("disabled", "unsupported parameter: thinking PLACEHOLDER-KEY"),
+        ):
+            config = {"ai": {"api_key": "PLACEHOLDER-KEY", "model": "claude-sonnet-4-6"}}
+            if thinking:
+                config["ai"]["thinking"] = thinking
+            with (
+                patch.dict("os.environ", {}, clear=True),
+                patch.object(credentials, "resolve_anthropic_model", return_value="claude-sonnet-4-6"),
+                patch.dict("sys.modules", {"anthropic": SimpleNamespace(Anthropic=anthropic_error(message))}),
+                self.assertRaises(credentials.AIRequestError) as raised,
+            ):
+                credentials.call_anthropic_text("prompt", config, 256)
+            cases.append(raised.exception)
+
+        for error in cases:
+            rendered = "".join(traceback.format_exception(error))
+            for placeholder in placeholders:
+                self.assertNotIn(placeholder, rendered)
+
     def test_openai_enabled_thinking_uses_provider_default_reasoning_mode(self):
         class CompletionResponse:
             status_code = 200
@@ -1002,6 +1078,75 @@ class CoerceIntTests(unittest.TestCase):
         self.assertEqual(credentials._coerce_int(999999, 2048, 1024, 32768), 32768)
         self.assertEqual(credentials._coerce_int("bad", 2048, 1024, 32768), 2048)
         self.assertEqual(credentials._coerce_int(float("nan"), 2048, 1024, 32768), 2048)
+
+class MalformedGatewayResponseFieldTests(unittest.TestCase):
+    """A gateway's 200 payload is untrusted: non-string fields must not crash."""
+
+    def setUp(self):
+        credentials._MODEL_RESOLVE_CACHE.clear()
+        credentials._THINKING_REJECTED_CACHE.clear()
+
+    @staticmethod
+    def _response(payload):
+        return SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: payload,
+        )
+
+    def test_resolve_anthropic_model_skips_non_string_model_ids(self):
+        config = {"ai": {
+            "service": "anthropic",
+            "api_key": "sk-placeholder",
+            "base_url": "https://gateway.example.com/v1",
+        }}
+        for bad_id in (123, None, {"id": "x"}, ["claude-sonnet-4-6"]):
+            with self.subTest(bad_id=bad_id):
+                credentials._MODEL_RESOLVE_CACHE.clear()
+                payload = {"data": [{"id": bad_id}, {"id": "Claude Sonnet 4.6"}]}
+                with patch(
+                    "bosshunter.ai.credentials.httpx.get",
+                    return_value=self._response(payload),
+                ):
+                    result = credentials.resolve_anthropic_model("claude-sonnet-4-6", config)
+                self.assertEqual(result, "Claude Sonnet 4.6")
+
+    def test_resolve_openai_model_does_not_coerce_non_string_model_ids(self):
+        config = {"ai": {
+            "service": "deepseek",
+            "api_key": "sk-placeholder",
+            "base_url": "https://gateway.example.com/v1",
+        }}
+        payload = {"data": [{"id": ""}, {"id": {"name": "v4"}}, {"id": "deepseek-v4"}]}
+        with patch(
+            "bosshunter.ai.credentials.httpx.get",
+            return_value=self._response(payload),
+        ):
+            result = credentials.resolve_openai_model("v4", config)
+        self.assertEqual(result, "deepseek-v4")
+
+    def test_openai_non_string_finish_reason_does_not_crash(self):
+        config = {"ai": {
+            "service": "deepseek",
+            "provider": "openai_compatible",
+            "api_key": "sk-placeholder",
+            "base_url": "https://gateway.example.com/v1",
+            "model": "deepseek-chat",
+            "thinking": "off",
+        }}
+        for finish_reason in (["length"], {"reason": "length"}, 123):
+            with self.subTest(finish_reason=finish_reason):
+                payload = {"choices": [{
+                    "finish_reason": finish_reason,
+                    "message": {"content": "可用回答"},
+                }]}
+                with patch(
+                    "bosshunter.ai.credentials.httpx.post",
+                    return_value=self._response(payload),
+                ):
+                    result = credentials.call_openai_compatible_text("prompt", config, 123)
+                self.assertEqual(result, "可用回答")
+
 
 if __name__ == "__main__":
     unittest.main()
